@@ -11,9 +11,11 @@ lacks, each measured on 2026-12-10 (README.md, "Findings"):
   44.1/48 kHz clip, and the clone then hisses ("tsst") at word ends. `lock` resamples with soxr.
 - Long text. Paragraphs (and long ones at sentence ends) are rendered one at a time, a runaway
   take (too long for its words) is re-seeded, and the parts are joined with pauses.
-- Post filter, per part: a treble shelf and low-pass (the model's bright sibilant bursts up to
-  20 kHz), a gentle gate (a ~200 Hz buzz in pauses that grows through a long take), then a gain
-  to -18 LUFS so parts match.
+- Post processing, per part: the Inworld voice isolator (a steady ~197 Hz tone under the
+  speech and in the pauses, measured up to -37 dBFS), a treble shelf and low-pass (the model's
+  bright sibilant bursts up to 20 kHz), a warmth EQ (the isolated voice sounds slightly thin),
+  then a gain to -18 LUFS so parts match. Without the isolator installed, "classic" is used:
+  the same treble filters and a gentle gate, which cannot remove the tone under speech.
 - Formats: mp3 (default, as OpenAI), wav, flac, opus, aac, pcm. `speed` via atempo.
 - On demand: the backend is started when a request needs it and stopped after IDLE_STOP_S idle
   seconds, but only if this proxy started it.
@@ -23,7 +25,9 @@ Usage:
   voxcpm2-proxy.py lock NAME SOURCE.wav [--description TEXT]
   voxcpm2-proxy.py design --description TEXT [--text TEXT] [--seeds 1-6] --out DIR
 
-Standard library only, plus ffmpeg on PATH.
+Standard library only, plus ffmpeg on PATH. The isolator runs as a separate program
+(VOXCPM2_ISOLATOR, from the inworld-voice-isolation package in its own venv); this proxy only
+calls it.
 """
 import argparse
 import base64
@@ -47,6 +51,9 @@ PORT = int(os.environ.get("VOXCPM2_PORT", "8115"))
 VOICES_DIR = Path(os.environ.get("VOXCPM2_VOICES", Path.home() / ".local/share/voxcpm2/voices"))
 DEFAULT_VOICE = os.environ.get("VOXCPM2_DEFAULT_VOICE", "analyst")
 IDLE_STOP_S = int(os.environ.get("VOXCPM2_IDLE_STOP_S", "900"))
+ISOLATOR = os.environ.get("VOXCPM2_ISOLATOR",
+                          str(Path.home() / ".local/lib/voxcpm2/isolator/bin/voice-isolate"))
+ISOLATOR_THREADS = os.environ.get("VOXCPM2_ISOLATOR_THREADS", "16")
 
 SAMPLE_RATE = 48000
 TARGET_LUFS = -18.0
@@ -59,11 +66,16 @@ RETRIES = 3
 # until 6 frames per text token) is several times that. Outside the band, re-seed.
 SEC_PER_WORD = (0.12, 0.8)
 
-# Chosen by ear on 2026-12-10 (seed-6 "analyst" voice). "none" sends the model's audio as is.
+# Chosen by ear on 2026-12-10 (seed-6 "analyst" voice). Each preset: (isolate first?, filter).
+# "default" was preferred over "classic" and over notch filters or DPDFNet, which left the voice
+# tinny. "none" sends the model's audio as is (still levelled).
+TREBLE = "highshelf=f=6500:g=-7:t=s:w=0.7,lowpass=f=11000:poles=2"
+WARMTH = "equalizer=f=230:t=o:w=1.5:g=2.5,equalizer=f=3200:t=o:w=1.2:g=-1.5"
+GATE = "agate=threshold=0.004:ratio=4:range=0.05:attack=3:release=150:knee=2"
 POST_FILTERS = {
-    "default": "highshelf=f=6500:g=-7:t=s:w=0.7,lowpass=f=11000:poles=2,"
-               "agate=threshold=0.004:ratio=4:range=0.05:attack=3:release=150:knee=2",
-    "none": "anull",
+    "default": (True, f"{TREBLE},{WARMTH}"),
+    "classic": (False, f"{TREBLE},{GATE}"),
+    "none": (False, "anull"),
 }
 
 ENCODERS = {
@@ -219,9 +231,30 @@ def render_part(text, ref_b64, seed, extra, work, idx):
     return best[1], best[2], attempt
 
 
+def isolator_available():
+    return os.access(ISOLATOR, os.X_OK)
+
+
+def isolate(raws, work):
+    """Run the voice isolator over all parts in one call (one model load). Returns new paths."""
+    src, dst = work / "iso-in", work / "iso-out"
+    src.mkdir()
+    for raw in raws:
+        os.link(raw, src / raw.name)
+    env = {**os.environ, "OMP_NUM_THREADS": ISOLATOR_THREADS}
+    t0 = time.time()
+    r = subprocess.run([ISOLATOR, str(src), str(dst), "--device", "cpu", "--no-background",
+                        "--float32"], capture_output=True, env=env, stdin=subprocess.DEVNULL)
+    out = [dst / raw.name for raw in raws]
+    if r.returncode != 0 or not all(p.is_file() for p in out):
+        raise RuntimeError(f"voice isolator failed: {r.stderr.decode(errors='replace')[-400:]}")
+    log(f"isolated {len(raws)} parts in {time.time() - t0:.1f}s")
+    return out
+
+
 def post_process(raw, post, work, idx):
     filtered = work / f"part{idx:03d}-f.wav"
-    ffmpeg("-i", str(raw), "-af", POST_FILTERS[post], "-ar", str(SAMPLE_RATE), "-ac", "1",
+    ffmpeg("-i", str(raw), "-af", POST_FILTERS[post][1], "-ar", str(SAMPLE_RATE), "-ac", "1",
            str(filtered))
     level = lufs(filtered)
     if level is None or level < -70:
@@ -267,6 +300,9 @@ def synthesize(req):
     post = req.get("post", meta.get("post", "default"))
     if post not in POST_FILTERS:
         raise BadRequest(f"post must be one of {', '.join(POST_FILTERS)}")
+    if POST_FILTERS[post][0] and not isolator_available():
+        log(f"no voice isolator at {ISOLATOR}; using post=classic")
+        post = "classic"
     seed = int(req.get("seed", meta.get("seed", 1)))
     extra = {k: req[k] for k in ("flow_steps", "cfg_scale", "temperature") if k in req}
 
@@ -278,19 +314,24 @@ def synthesize(req):
         with synth_lock, tempfile.TemporaryDirectory(prefix="voxcpm2-") as tmp:
             ensure_backend()
             work = Path(tmp)
-            done, retries = [], 0
-            for i, (part, pause) in enumerate(parts):
+            raws, retries = [], 0
+            for i, (part, _) in enumerate(parts):
                 raw, _, tries = render_part(part, ref_b64, seed, extra, work, i)
                 retries += tries
-                done.append((post_process(raw, post, work, i), pause))
+                raws.append(raw)
+            if POST_FILTERS[post][0]:
+                raws = isolate(raws, work)
+            done = [(post_process(raw, post, work, i), pause)
+                    for i, (raw, (_, pause)) in enumerate(zip(raws, parts))]
             audio, ctype = join_and_encode(done, fmt, speed, work)
     finally:
         with state_lock:
             state["busy"] -= 1
             state["last_used"] = time.time()
     log(f"voice={name} parts={len(parts)} retries={retries} chars={len(text)} "
-        f"took={time.time() - t0:.1f}s format={fmt}")
-    return audio, ctype, {"X-Voice": name, "X-Parts": str(len(parts)), "X-Retries": str(retries)}
+        f"post={post} took={time.time() - t0:.1f}s format={fmt}")
+    return audio, ctype, {"X-Voice": name, "X-Parts": str(len(parts)), "X-Retries": str(retries),
+                          "X-Post": post}
 
 
 # --- HTTP ------------------------------------------------------------------------------------
@@ -314,7 +355,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self.send(200, {"status": "ok", "backend_up": backend_up()})
+            self.send(200, {"status": "ok", "backend_up": backend_up(),
+                            "isolator": isolator_available()})
         elif self.path == "/v1/models":
             self.send(200, {"object": "list", "data": [{"id": "voxcpm2", "object": "model",
                                                         "owned_by": "local"}]})

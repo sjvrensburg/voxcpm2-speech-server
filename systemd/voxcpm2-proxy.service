@@ -11,7 +11,7 @@
 # No authentication: keep it on loopback, or put an authenticating proxy in front.
 
 [Unit]
-Description=VoxCPM2 speech proxy (saved voices, long text, post filter) on :8115
+Description=VoxCPM2 speech proxy (saved voices, long text, voice isolation, post filter) on :8115
 After=network-online.target
 
 [Service]
@@ -21,10 +21,12 @@ Environment=VOXCPM2_PORT=8115
 Environment=VOXCPM2_BACKEND=http://127.0.0.1:8114
 Environment=VOXCPM2_DEFAULT_VOICE=analyst
 Environment=VOXCPM2_IDLE_STOP_S=900
+Environment=VOXCPM2_ISOLATOR=%h/.local/lib/voxcpm2/isolator/bin/voice-isolate
+Environment=VOXCPM2_ISOLATOR_THREADS=16
 ExecStart=/usr/bin/python3 %h/.local/lib/voxcpm2/voxcpm2-proxy.py serve
 Restart=on-failure
 RestartSec=5
-MemoryMax=1G
+MemoryMax=12G
 
 [Install]
 WantedBy=default.target

@@ -1,0 +1,46 @@
+# VoxCPM2 text-to-speech backend: stock llama.cpp llama-server on 127.0.0.1:8114, CPU only.
+# Clients talk to voxcpm2-proxy.service (:8115), which starts this unit on demand and stops it
+# after 15 min idle. See README.md.
+#
+# Edit the three paths below (LLAMA_SERVER, MODEL, MMPROJ) for your machine. llama.cpp must be
+# b12621 or newer (VoxCPM2 support). Any backend build works: --device none keeps it on the CPU.
+#
+# Why the CPU: on an AMD Ryzen AI Max+ 395 (Radeon 8060S iGPU, Vulkan) the CPU was faster,
+# RTF 0.97 against 1.13-1.29 with everything offloaded. On a discrete GPU, measure before
+# copying this: drop --device none / --n-gpu-layers 0 / --no-mmproj-offload to try it.
+#
+# Install:
+#   cp llama-voxcpm2.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload        # NOT `enable`: the proxy starts it
+
+[Unit]
+Description=llama-server — VoxCPM2 text-to-speech (CPU, on demand, behind voxcpm2-proxy)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/src/llama.cpp/build/bin/llama-server \
+  --model %h/models/voxcpm2/voxcpm2-Q8_0.gguf \
+  --mmproj %h/models/voxcpm2/mmproj-voxcpm2-F16.gguf \
+  --device none \
+  --n-gpu-layers 0 \
+  --no-mmproj-offload \
+  --threads 16 \
+  --parallel 1 \
+  --ctx-size 8192 \
+  --host 127.0.0.1 \
+  --port 8114 \
+  --alias voxcpm2
+
+# --threads 16: half of a 32-thread CPU, what the measurements used. Not swept.
+# --parallel 1: the proxy renders one part at a time under a lock; a second slot only costs RAM.
+# --ctx-size 8192: one position per 160 ms frame, so a 600-character part (~45 s) plus a 30 s
+#   reference fits many times over. The default (32768 x 4 slots) reserves memory for nothing.
+
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+MemoryMax=10G
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,30 @@
+# VoxCPM2 speech proxy on 127.0.0.1:8115: OpenAI-style POST /v1/audio/speech with saved voices,
+# long-text splitting, a post filter and mp3/wav/flac/opus/aac/pcm output. It starts
+# llama-voxcpm2.service on the first request and stops it after VOXCPM2_IDLE_STOP_S idle.
+#
+# Install:
+#   install -Dm755 voxcpm2-proxy.py ~/.local/lib/voxcpm2/voxcpm2-proxy.py
+#   cp llama-voxcpm2.service voxcpm2-proxy.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now voxcpm2-proxy
+#
+# No authentication: keep it on loopback, or put an authenticating proxy in front.
+
+[Unit]
+Description=VoxCPM2 speech proxy (saved voices, long text, post filter) on :8115
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=VOXCPM2_PORT=8115
+Environment=VOXCPM2_BACKEND=http://127.0.0.1:8114
+Environment=VOXCPM2_DEFAULT_VOICE=analyst
+Environment=VOXCPM2_IDLE_STOP_S=900
+ExecStart=/usr/bin/python3 %h/.local/lib/voxcpm2/voxcpm2-proxy.py serve
+Restart=on-failure
+RestartSec=5
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target
